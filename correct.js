@@ -13,6 +13,8 @@ const RULES = [
 [/\b(I|you|we|they) doesn't\b/gi, "$1 don't", 'Bei I, you, we, they heißt es don\'t.'],
 [/\bsince ((?:one|two|three|four|five|six|seven|eight|nine|ten|\d+|a few|many|some) (?:minutes?|hours?|days?|weeks?|months?|years?))\b(?! ago)/gi, 'for $1', 'Für eine Dauer nimmst du for. since steht nur bei einem Startpunkt, etwa since 2020.'],
 [/\bI (?:am|'m) agree\b|\bI'm agree\b/gi, 'I agree', 'agree ist selbst das Verb: I agree, ohne am.'],
+[/\b(I|you|we|they)(?: am|'m| are|'re) not agree\b/gi, "$1 don't agree", 'agree ist selbst das Verb: I don\'t agree, ohne am.'],
+[/\b(two|three|four|five|six|seven|eight|nine|ten|many|several) (dog|cat|car|house|brother|sister|friend|day|week|month|year|hour|minute|book|apple|room|bag|ticket|shoe|egg|student|teacher|hotel|table|chair|thing|word|question|colleague|language|euro)\b(?!-)/gi, '$1 $2s', 'Bei mehreren steht die Mehrzahl mit -s.'],
 [/\binformations\b/gi, 'information', 'information hat im Englischen keine Mehrzahl.'],
 [/\badvices\b/gi, 'advice', 'advice hat keine Mehrzahl. Einzeln: a piece of advice.'],
 [/\bfurnitures\b/gi, 'furniture', 'furniture hat keine Mehrzahl.'],
@@ -41,6 +43,7 @@ function localCheck(text) {
   for (const [re, to, why] of RULES) for (const m of text.matchAll(re)) {
     let v = m[0].replace(new RegExp(re.source, re.flags.replace('g', '')), to);
     if (typeof to === 'function') v = to(...m); else if (v === m[0]) v = to.replace(/\$(\d)/g, (_, n) => m[n] ?? '');
+    const lead = m[0].match(/^[^\w]*/)[0].length; if (lead && v.startsWith(m[0].slice(0, lead))) { m.index += lead; m[0] = m[0].slice(lead); v = v.slice(lead); }
     if (v !== m[0] && !out.some(o => overlap(o, { offset: m.index, length: m[0].length }))) out.push({ offset: m.index, length: m[0].length, replacements: [{ value: v }], why }); }
   return out.sort((a, b) => a.offset - b.offset);
 }
@@ -48,7 +51,7 @@ const overlap = (a, b) => a.offset < b.offset + b.length && b.offset < a.offset 
 /* Eine Übungsantwort mit der Lösung vergleichen und den Unterschied auf Deutsch benennen */
 function diagnose(given, target) {
   if (!given || !given.trim()) return '';
-  const rule = localCheck(given).find(r => r.why !== RULES.at(-1)[2]); if (rule) return `„${rule.replacements[0].value.trim()}“ statt „${given.slice(rule.offset, rule.offset + rule.length).trim()}“. ${rule.why}`;
+  const rule = localCheck(given).find(r => r.why !== RULES[RULES.length - 1][2]); if (rule) return `„${rule.replacements[0].value.trim()}“ statt „${given.slice(rule.offset, rule.offset + rule.length).trim()}“. ${rule.why}`;
   const g = norm(given), t = norm(target), extra = [...g], miss = [];
   for (const w of t) { const i = extra.indexOf(w); if (i < 0) miss.push(w); else extra.splice(i, 1); }
   if (!miss.length && !extra.length) return 'Alle Wörter stimmen, nur die Reihenfolge ist anders.';

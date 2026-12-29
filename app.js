@@ -27,7 +27,7 @@ function cleanUnit(u) {
 function merge(name, r) {
   if (name === 'state') { const s = mem.state;
     for (const f of ['done', 'days']) for (const k in r[f] || {}) if (okKey(k)) s[f][k] = Math.max(s[f][k] || 0, +r[f][k] || 0);
-    if ((r.set?.t || 0) >= (s.set.t || 0)) { s.set = { goal: +r.set?.goal || 30, speak: r.set?.speak !== false, auto: r.set?.auto !== false, net: r.set?.net !== false, t: +r.set?.t || 0 }; if (BASE.some(u => u.id === r.start)) s.start = r.start; }
+    if ((r.set?.t || 0) >= (s.set.t || 0)) { s.set = { goal: +r.set?.goal || 30, speak: r.set?.speak !== false, auto: r.set?.auto !== false, net: r.set?.net !== false, kb: !!mem.state.set.kb, t: +r.set?.t || 0 }; if (BASE.some(u => u.id === r.start)) s.start = r.start; }
   } else if (name === 'own') { for (const k in r.items || {}) { const o = r.items[k]; if (okKey(k) && o?.en && o.de && !mem.own.items[k]) mem.own.items[k] = { en: str(o.en, 300), de: str(o.de, 300), why: str(o.why, 400), alts: arr(o.alts).slice(0, 5).map(x => str(x, 240)), ...(o.mend ? { mend: 1 } : {}) }; } }
   else if (name.startsWith('cards-')) { const c = mem.cards[name.slice(6)] ??= {}; for (const k in r.c || {}) if (okKey(k) && r.c[k] && (!c[k] || (r.c[k].s || 0) > (c[k].s || 0))) { const o = r.c[k]; c[k] = { b: +o.b || 0, w: +o.w || 0, m: +o.m || 0, d: +o.d || 0, s: +o.s || 0, u: +o.u || 0 }; if (/^[a-z]+$/.test(o.x || '')) c[k].x = o.x; } }
 }
@@ -74,34 +74,64 @@ function addOwn(en, de, why, mend) {
 }
 
 /* ---------- Ton ---------- */
-let voiceErr = '';
 const canHear = () => 'speechSynthesis' in window;
-function browserVoice(text, rate) { return new Promise((ok, no) => { if (!('speechSynthesis' in window)) return no();
-  speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.lang = 'en-GB'; u.rate = rate; const v = speechSynthesis.getVoices().find(v => /^en/i.test(v.lang)); if (v) u.voice = v; u.onend = ok; u.onerror = no; speechSynthesis.speak(u); }); }
-async function speak(text, rate = 1) {
-  document.body.classList.add('talking');
-  try { await browserVoice(text, rate); }
-  catch {} document.body.classList.remove('talking');
+const diag = { ton: '', mik: '', text: '' }; /* letzte technische Meldungen für den Selbsttest */
+function hint(t) { const e = $('#toast'); e.textContent = t; e.hidden = !t; clearTimeout(hint.t); hint.t = setTimeout(() => e.hidden = true, 9000); }
+const FUN = /Albert|Bad News|Bahh|Bells|Boing|Bubbles|Cellos|Good News|Jester|Organ|Superstar|Trinoids|Whisper|Wobble|Zarvox|Fred|Junior|Ralph|Kathy|Eddy|Flo|Grandma|Grandpa|Reed|Rocko|Sandy|Shelley/;
+/* Die beste englische Stimme: keine Scherzstimmen, lieber auf dem Gerät vorhanden */
+function bestVoice() {
+  const sc = v => (/^en[-_]GB/i.test(v.lang) ? 3 : /^en[-_]US/i.test(v.lang) ? 2 : 0) + (v.localService ? 2 : 0) + (/Daniel|Kate|Serena|Martha|Arthur|Samantha|Google|Natural|Enhanced|Premium/.test(v.name) ? 2 : 0) - (FUN.test(v.name) ? 20 : 0);
+  return speechSynthesis.getVoices().filter(v => /^en/i.test(v.lang)).sort((a, b) => sc(b) - sc(a))[0];
 }
-const hush = () => { try { speechSynthesis.cancel(); } catch {} };
+if (canHear()) { try { speechSynthesis.getVoices(); speechSynthesis.addEventListener?.('voiceschanged', () => {}); } catch {} }
+let turn = 0, lastCancel = 0, unlock = 0, talkNow = null;
+/* iPhones geben Ton erst frei, wenn beim ersten Tippen gesprochen wird */
+document.addEventListener('click', () => { if (unlock || !canHear()) return; unlock = 1; try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; u.lang = 'en-GB'; u.onend = u.onerror = () => { unlock = 2; }; setTimeout(() => { unlock = 2; }, 1500); speechSynthesis.speak(u); } catch { unlock = 2; } }, true);
+const hush = () => { turn++; try { if (canHear() && unlock !== 1 && (speechSynthesis.speaking || speechSynthesis.pending)) { speechSynthesis.cancel(); lastCancel = Date.now(); } } catch {} };
+function utter(text, rate, plain, me) { return new Promise((ok, no) => {
+  const u = talkNow = new SpeechSynthesisUtterance(text), v = plain ? null : bestVoice(); u.lang = v ? v.lang.replace('_', '-') : plain ? 'en-US' : 'en-GB'; u.rate = rate; if (v) u.voice = v;
+  const quiet = setTimeout(() => no({ error: 'kein Start' }), 3500), max = setTimeout(ok, 6000 + text.length * 160 / rate);
+  const done = f => e => { clearTimeout(quiet); clearTimeout(max); f(e); };
+  u.onstart = () => clearTimeout(quiet); u.onend = done(ok); u.onerror = done(no);
+  try { speechSynthesis.resume(); speechSynthesis.speak(u); } catch (e) { done(no)({ error: String(e?.name) }); } }); }
+async function speak(text, rate = 1) {
+  if (!canHear()) { diag.ton = 'nicht vorhanden'; return false; }
+  hush(); const me = turn; document.body.classList.add('talking'); let ok = false;
+  try {
+    /* Direkt nach einem Abbruch verschlucken manche Handys den nächsten Satz: kurz warten */
+    const w = 120 - (Date.now() - lastCancel); if (w > 0) await new Promise(r => setTimeout(r, w));
+    for (let n = 0; n < 2 && me === turn && !ok; n++) try { await utter(text, rate, n > 0, me); ok = true; diag.ton = 'ok'; }
+      catch (e) { if (me !== turn || /cancel|interrupt/.test(e?.error)) return false; diag.ton = e?.error || 'Fehler'; speechSynthesis.cancel(); lastCancel = Date.now(); await new Promise(r => setTimeout(r, 150)); }
+    if (!ok && me === turn) hint('Das Vorlesen startet auf diesem Gerät nicht. Unter „Fortschritt“ findest du den Test für Ton und Mikrofon mit Lösungen.');
+  } finally { if (me === turn) document.body.classList.remove('talking'); }
+  return ok;
+}
 
 /* ---------- Mikrofon: englische Erkennung des Browsers, sonst Diktat über die Tastatur ---------- */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let srOff = !SR, mic = null;
+let srOff = !SR || !!mem.state.set.kb, mic = null, fails = 0;
 const canTalk = () => !srOff;
-function endMic() { const m = mic; mic = null; if (m) { drawMic(); m.end(m.alts || [], m.err); } }
+function endMic() { const m = mic; mic = null; if (m) { m.off(); drawMic(); m.end(m.alts || [], m.err); } }
+/* Android liefert Zwischenstände teils mehrfach („I“, „I am“): nur den vollständigsten behalten */
+const joinHeard = a => a.map(x => x.trim()).reduce((o, x) => { if (o.length && x.toLowerCase().startsWith(o[o.length - 1].toLowerCase())) o[o.length - 1] = x; else o.push(x); return o; }, []).join(' ');
 function talk(on, end) {
-  hush(); if (mic) { mic.stop(); return; }
-  if (!srOff) { const r = new SR(); r.lang = 'en-US'; r.interimResults = true; r.maxAlternatives = 4;
-    mic = { kind: 's', on, end, stop: () => r.stop() }; const me = mic;
-    r.onresult = e => { const all = [...e.results]; on(all.map(x => x[0].transcript).join(' '), all.every(x => x.isFinal)); const l = all[all.length - 1]; if (l.isFinal) me.alts = [...l].map(a => all.slice(0, -1).map(x => x[0].transcript).concat(a.transcript).join(' ')); };
-    r.onerror = e => { if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error)) { srOff = true; me.err = canTalk() ? 'again' : 'off'; } else if (e.error === 'no-speech') me.err = 'silent'; else if (e.error !== 'aborted') me.err = 'net'; };
-    r.onend = () => { if (mic === me) endMic(); };
-    try { r.start(); } catch { mic = null; srOff = true; end([], canTalk() ? 'again' : 'off'); return; }
-  } else { end([], 'off'); return; }
+  if (mic) { mic.stop(); return; } hush();
+  if (srOff) { end([], 'off'); return; }
+  let r; const T = {}; const arm = (k, ms, f) => { clearTimeout(T[k]); T[k] = setTimeout(f, ms); };
+  try { r = new SR(); } catch { srOff = true; end([], 'off'); return; }
+  r.lang = 'en-US'; r.interimResults = true; r.maxAlternatives = 4;
+  const me = mic = { on, end, got: false, off: () => Object.values(T).forEach(clearTimeout), stop: () => { try { r.stop(); } catch {} arm('kill', 1500, () => { try { r.abort(); } catch {} if (mic === me) endMic(); }); } };
+  const fail = e => { me.err = e; if (e === 'off' || e === 'deny') srOff = true; else if (++fails >= 2 && !me.got) { srOff = true; me.err = 'off'; } };
+  r.onstart = () => { clearTimeout(T.start); arm('silent', 9000, () => { if (!me.got) { fail('silent'); diag.mik = 'nichts gehört'; } me.stop(); }); };
+  r.onresult = e => { const all = [...e.results], txt = joinHeard(all.map(x => x[0].transcript)); if (!txt) return; me.got = true; fails = 0; diag.mik = 'ok'; clearTimeout(T.silent); me.on(txt, false);
+    const l = all[all.length - 1]; me.alts = [...l].map(a => joinHeard([...all.slice(0, -1).map(x => x[0].transcript), a.transcript])); arm('pause', 1800, me.stop); };
+  r.onerror = e => { if (e.error === 'aborted' && me.got) return; diag.mik = e.error; fail(e.error === 'not-allowed' ? 'deny' : ['service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error) ? 'off' : e.error === 'no-speech' ? 'silent' : 'net'); };
+  r.onend = () => { if (mic === me) { if (!me.got && !me.err) fail('silent'); endMic(); } };
+  arm('start', 20000, () => { diag.mik = 'kein Start'; fail('off'); me.stop(); });
+  try { r.start(); } catch (e) { diag.mik = String(e?.name); fail('off'); return endMic(); }
   drawMic();
 }
-const MICMSG = { again: 'Tippe bitte noch einmal auf das Mikrofon.', off: 'Nimm hier das Mikrofon deiner Tastatur: ins Feld tippen, Mikrofon-Taste drücken, sprechen.', silent: 'Ich habe nichts gehört. Versuch es noch einmal.', net: 'Die Spracherkennung antwortet gerade nicht. Versuch es noch einmal.' };
+const MICMSG = { deny: 'Das Mikrofon ist für diese Seite gesperrt. Du kannst es in den Einstellungen deines Browsers erlauben. Bis dahin hilft die Mikrofon-Taste deiner Tastatur.', off: 'Nimm hier das Mikrofon deiner Tastatur: ins Feld tippen, Mikrofon-Taste drücken, sprechen.', silent: 'Ich habe nichts gehört. Versuch es noch einmal.', net: 'Die Spracherkennung antwortet gerade nicht. Versuch es noch einmal.' };
 /* Handy-Weg: Die Tastatur diktiert ins Feld, die App wertet den Text aus */
 const KBHELP = `<details class="kb"><summary>So diktierst du am Handy auf Englisch</summary><ol><li>Tippe ins Feld, damit die Tastatur erscheint.</li><li>Stell die Tastatur auf Englisch: am iPhone über die Taste mit der Weltkugel, bei Android über die Weltkugel oder langes Drücken der Leertaste.</li><li>Drück die Mikrofon-Taste der Tastatur und sprich.</li></ol><p><b>Englisch fehlt?</b> iPhone: Einstellungen, Allgemein, Tastatur, Tastaturen, dort Englisch hinzufügen und die Diktierfunktion einschalten. Android: in den Einstellungen deiner Tastatur Englisch als Sprache und bei der Spracheingabe hinzufügen.</p><p>Tippt die Tastatur deutsche Wörter, steht sie noch auf Deutsch.</p></details>`;
 let kbTimer = 0;
@@ -110,7 +140,7 @@ function kbInput(v) {
   if (l) l.innerHTML = x.type === 'read' && v.trim() ? h.words.map(w => `<span class="${w.ok ? 'y' : ''}">${esc(w.w)}</span>`).join(' ') : '';
   if (h.score > .95) { const at = S.i; kbTimer = setTimeout(() => { if (S && S.i === at && !fb && ex.text === v) heard([v]); }, 900); }
 }
-function drawMic() { document.querySelectorAll('.mic').forEach(b => { b.classList.toggle('on', !!mic); b.setAttribute('aria-label', mic ? 'Aufnahme beenden' : 'Sprechen'); const t = b.querySelector('span'); if (t) t.textContent = mic ? 'Ich höre zu, tippe zum Beenden' : 'Tippen und sprechen'; }); }
+function drawMic() { document.querySelectorAll('.mic').forEach(b => { b.classList.toggle('on', !!mic); b.setAttribute('aria-label', mic ? 'Aufnahme beenden' : 'Sprechen'); const t = b.querySelector('span'); if (t) t.textContent = mic ? 'Ich höre zu, tippe zum Beenden' : b.dataset.a === 'tmik' ? 'Mikrofon testen' : 'Tippen und sprechen'; }); }
 
 /* ---------- Neue Einheiten aus dem Satzbaukasten ---------- */
 const seenSents = () => new Set([...mem.gen.flatMap(u => u.sents), ...Object.values(mem.own.items)].map(s => strip(s.en)));
@@ -148,7 +178,7 @@ function dayPlan() {
   const p = planDone(), n = Math.min(8, mistakes().length) + Math.min(12, due().length), t = thirdStep(), cur = current(), end = endless();
   const rows = [['r', 'review', 'Wiederholen', n ? plural(n, 'Karte ist', 'Karten sind') + ' heute dran' : allCards().length ? 'Nichts offen, dein Gedächtnis hat Pause' : 'Ab morgen, wenn du etwas gelernt hast', !n], ['l', 'cta', 'Neue Lektion', end ? 'Nächste Einheit der Endlos-Linie' : cur.title + ', Lektion ' + (doneN(cur) + 1), false], ['s', 'third', 'Hören und sprechen', t.name, false]];
   const ok = rows.filter(r => p[r[0]] || (r[0] === 'r' && r[4] && allCards().length)).length;
-  return `<section class="plan"><h2>${ok === 3 ? 'Tagesplan geschafft' : 'Dein Tagesplan'}</h2>${rows.map(([k, a, b, c, off]) => { const d = p[k] || (k === 'r' && off && allCards().length); return `<button data-a="${a}" ${off ? 'disabled' : ''} class="${d ? 'did' : ''}"><span class="box">${d ? ic('check') : ''}</span><span><b>${b}</b><small>${esc(c)}</small></span></button>`; }).join('')}</section>`;
+  return `${canHear() ? '' : '<p class="note"><b>Dieser Browser kann nicht vorlesen.</b> Öffne die Adresse direkt in Chrome (Android) oder Safari (iPhone), nicht innerhalb einer anderen App.</p>'}<section class="plan"><h2>${ok === 3 ? 'Tagesplan geschafft' : 'Dein Tagesplan'}</h2>${rows.map(([k, a, b, c, off]) => { const d = p[k] || (k === 'r' && off && allCards().length); return `<button data-a="${a}" ${off ? 'disabled' : ''} class="${d ? 'did' : ''}"><span class="box">${d ? ic('check') : ''}</span><span><b>${b}</b><small>${esc(c)}</small></span></button>`; }).join('')}</section>`;
 }
 function tipHtml(u) { return u.tip.map(l => /^>/.test(l) ? (([a, b]) => `<p class="ex"><b lang="en">${esc(a.trim())}</b>${b ? ` <span>${esc(b.trim())}</span>` : ''}</p>`)(l.slice(1).split('=')) : `<p>${esc(l)}</p>`).join(''); }
 function home() {
@@ -210,10 +240,13 @@ function answer(text, giveUp) {
 const KINDS = { TYPOS: 'Rechtschreibung', GRAMMAR: 'Grammatik', PUNCTUATION: 'Zeichensetzung', CASING: 'Groß- und Kleinschreibung', CONFUSED_WORDS: 'Verwechseltes Wort', FALSE_FRIENDS: 'Falscher Freund', COLLOCATIONS: 'Feste Wortverbindung', STYLE: 'Stil', REDUNDANCY: 'Überflüssiges Wort', TYPOGRAPHY: 'Schreibweise' };
 /* Korrekturen von hinten nach vorne einsetzen; from..to begrenzt auf einen Satz */
 function apply(text, ms, from = 0, to = text.length) { let t = text.slice(from, to); for (const m of [...ms].sort((a, b) => b.offset - a.offset)) if (m.offset >= from && m.offset + m.length <= to) t = t.slice(0, m.offset - from) + m.replacements[0].value + t.slice(m.offset - from + m.length); return t; }
+/* Bei mehreren Wörtern den Vorschlag nehmen, der am meisten vom Original behält: „two dog“ wird „two dogs“, nicht „to dog“ */
+function pickFix(was, opts) { if (!/ /.test(was)) return opts[0]; const pre = o => { let i = 0; while (i < was.length && was[i] === o[i]) i++; return i; }; return opts.slice(0, 5).sort((a, b) => pre(b) - pre(a))[0]; }
 async function online(text) {
-  const res = await fetch('https://api.languagetool.org/v2/check', { method: 'POST', body: new URLSearchParams({ text, language: 'en-GB', motherTongue: 'de' }), signal: AbortSignal.timeout?.(15000) });
+  const ask = () => fetch('https://api.languagetool.org/v2/check', { method: 'POST', body: new URLSearchParams({ text, language: 'en-GB', motherTongue: 'de' }), signal: AbortSignal.timeout?.(9000) });
+  const res = await ask().catch(ask); /* einmal neu versuchen, wenn die Verbindung hängt */
   if (!res.ok) throw { status: res.status };
-  return (await res.json()).matches.filter(m => m.replacements?.length && Number.isInteger(m.offset)).map(m => ({ offset: m.offset, length: m.length, replacements: [{ value: String(m.replacements[0].value) }], why: (KINDS[m.rule?.category?.id] || 'Hinweis') + ': ' + String(m.message || '') }));
+  return (await res.json()).matches.filter(m => m.replacements?.length && Number.isInteger(m.offset)).map(m => ({ offset: m.offset, length: m.length, replacements: [{ value: pickFix(text.substr(m.offset, m.length), m.replacements.map(r => String(r.value))) }], why: m.rule?.category?.id === 'TYPOS' ? 'Rechtschreibung: Dieses Wort ist falsch geschrieben.' : (KINDS[m.rule?.category?.id] || 'Hinweis') + ': ' + String(m.message || '') }));
 }
 /* Eigene Regeln haben Vorrang, weil sie auf Deutsch erklären */
 async function correct(text) {
@@ -234,11 +267,19 @@ async function checkEssay() {
   coWait = false; coSave(); if (view === 'coach' && !S) render();
 }
 async function checkReply(msg) {
-  const { ms } = await correct(msg.t); const real = ms.filter(m => m.why !== RULES.at(-1)[2] && !/^(Zeichensetzung|Groß|Schreibweise|Stil)/.test(m.why)); if (!real.length) return;
+  const { ms } = await correct(msg.t); const real = ms.filter(m => m.why !== RULES[RULES.length - 1][2] && !/^(Zeichensetzung|Groß|Schreibweise|Stil)/.test(m.why)); if (!real.length) return;
   msg.fix = { right: apply(msg.t, ms), why: real.slice(0, 3).map(m => m.why).join(' ') }; keep(msg.t, real); coSave(); if (view === 'coach' && !S && co.msgs.includes(msg)) render();
 }
 
 /* ---------- Fortschritt ---------- */
+function selfTest() {
+  const ton = { yes: 'Vorlesen funktioniert.', ask: 'Hast du die Stimme gehört?', no: 'iPhone: Stummschalter an der Seite ausschalten und die Lautstärke erhöhen, während die Stimme spricht. Android: Medienlautstärke erhöhen und in den Handy-Einstellungen nach „Sprachausgabe“ suchen, dort Englisch installieren.', fail: 'Dein Browser startet keine Stimme. Öffne die App in Chrome (Android) oder Safari (iPhone). Bei Android zusätzlich in den Handy-Einstellungen unter „Sprachausgabe“ Englisch installieren.' }[diag.heard] || '';
+  const mi = !diag.micr ? '' : diag.micr === 'yes' ? 'Mikrofon funktioniert. Verstanden: ' + diag.said : diag.micr === 'none' ? 'Dieser Browser hat keine Spracherkennung. Nimm Chrome oder Safari, oder das Mikrofon der Tastatur.' : MICMSG[diag.micr] || MICMSG.net;
+  const tx = { '': '', wait: 'Wird geprüft …', yes: 'Textprüfung funktioniert.' }[diag.text] ?? 'Die Textprüfung ist gerade nicht erreichbar (' + diag.text + '). Prüfe die Internetverbindung und schalte einen Werbeblocker für diese Seite aus.';
+  const inf = [/iPhone|iPad/.test(navigator.userAgent) ? 'iPhone' : /Android/.test(navigator.userAgent) ? 'Android' : 'Computer', /CriOS|Chrome/.test(navigator.userAgent) ? (/SamsungBrowser/.test(navigator.userAgent) ? 'Samsung Internet' : 'Chrome') : /Firefox|FxiOS/.test(navigator.userAgent) ? 'Firefox' : 'Safari', matchMedia('(display-mode: standalone)').matches || navigator.standalone ? 'vom Startbildschirm' : 'im Browser', 'englische Stimmen: ' + (canHear() ? speechSynthesis.getVoices().filter(v => /^en/i.test(v.lang)).length : 'keine'), 'Spracherkennung: ' + (SR ? 'vorhanden' : 'fehlt'), diag.ton && 'Ton: ' + diag.ton, diag.mik && 'Mikrofon: ' + diag.mik].filter(Boolean).join(', ');
+  return `<h2 id="test">Ton und Mikrofon testen</h2><div class="tests"><div><button class="btn alt" data-a="tton">Vorlesen testen</button>${ton ? `<p role="status">${esc(ton)}</p>` : ''}${diag.heard === 'ask' ? '<div class="row"><button class="btn" data-a="tyes">Ja</button><button class="btn" data-a="tno">Nein</button></div>' : ''}</div>
+  <div><button class="btn alt mic" data-a="tmik"><span>Mikrofon testen</span></button><p class="mut">Tippe und sage: „Good morning“.</p><p id="tsaid" lang="en"></p>${mi ? `<p role="status">${esc(mi)}</p>` : ''}</div><div><button class="btn alt" data-a="ttext">Textprüfung testen</button>${tx ? `<p role="status">${esc(tx)}</p>` : ''}</div></div><p class="mut">${esc(inf)}</p>`;
+}
 function weakUnits() { return units().map(u => [u, Object.values(mem.cards[u.id] || {}).reduce((a, c) => a + (c.w || 0), 0)]).filter(x => x[1] > 1).sort((a, b) => b[1] - a[1]).slice(0, 3); }
 function progress() {
   const cs = allCards(), safe = cs.filter(c => c.b >= 3 && !c.m).length, d = dayNo(), week = [...Array(7).keys()].map(i => d - 6 + i), g = mem.state.set.goal, max = Math.max(g, ...week.map(x => mem.state.days[x] || 0));
@@ -247,9 +288,9 @@ function progress() {
   <h2>Richtige Antworten in den letzten 7 Tagen</h2><div class="week">${week.map(x => { const v = mem.state.days[x] || 0; return `<div><i>${v}</i><span class="${v >= g ? 'hit' : ''}" style="height:${Math.max(2, v / max * 120)}px"></span><small>${new Date(x * 864e5).toLocaleDateString('de-AT', { weekday: 'short', timeZone: 'UTC' })}</small></div>`; }).join('')}</div>
   <h2>Deine Linie</h2><div class="lv">${Object.keys(LEVELS).slice(0, 4).map(L => { const us = BASE.filter(u => u.level === L), p = us.reduce((a, u) => a + doneN(u), 0) / us.length / 5 * 100; return `<div class="${L}"><b>${L}</b><span><i style="width:${p}%"></i></span><em>${Math.round(p)} %</em></div>`; }).join('')}</div>
   ${weakUnits().length ? `<h2>Hier hakt es noch</h2><p>Am häufigsten falsch lagst du bei diesen Themen. Ein Tipp startet acht neue Sätze dazu.</p><div class="modes">${weakUnits().map(([u, n]) => `<button data-a="weak" data-v="${u.id}"><b>${esc(u.title)}</b><span>${esc(u.sub)}, ${plural(n, 'Fehler', 'Fehler')}</span></button>`).join('')}</div>` : ''}
-  <h2>Einstellungen</h2><div class="sets"><label for="goal">Tagesziel<select id="goal">${[15, 30, 50, 80].map(v => `<option value="${v}" ${v === g ? 'selected' : ''}>${v} richtige Antworten</option>`).join('')}</select></label>
+  ${selfTest()}<h2>Einstellungen</h2><div class="sets"><label for="goal">Tagesziel<select id="goal">${[15, 30, 50, 80].map(v => `<option value="${v}" ${v === g ? 'selected' : ''}>${v} richtige Antworten</option>`).join('')}</select></label>
   <label for="start">Einstieg<select id="start">${BASE.filter((u, i) => i % 8 === 0).map(u => `<option value="${u.id}" ${u.id === mem.state.start ? 'selected' : ''}>${u.level}</option>`).join('')}</select></label>
-  <label for="speak"><input type="checkbox" id="speak" ${s.speak ? 'checked' : ''}>Sprechübungen in Lektionen</label><label for="auto"><input type="checkbox" id="auto" ${s.auto ? 'checked' : ''}>Englisch automatisch vorlesen</label><label for="net"><input type="checkbox" id="net" ${s.net !== false ? 'checked' : ''}>Online-Korrektur mit LanguageTool (Texte und Gespräche)</label></div><h2>Sicherung</h2><p>Dein Fortschritt liegt nur auf diesem Gerät, ganz ohne Konto. Speichere ab und zu eine Sicherung. Damit ziehst du auch auf ein anderes Gerät um.</p><div class="row"><button class="btn" data-a="backup">Sicherung speichern</button><label class="btn alt" for="restore">Sicherung laden<input type="file" id="restore" accept=".json,application/json"></label></div>${saveMsg ? `<p class="note" role="status">${esc(saveMsg)}</p>` : ''}<p class="mut">Spracherkennung und Vorlesen übernimmt dein Browser. Je nach Browser wird die Aufnahme dafür an dessen Hersteller geschickt.</p></div>`;
+  <label for="speak"><input type="checkbox" id="speak" ${s.speak ? 'checked' : ''}>Sprechübungen in Lektionen</label><label for="auto"><input type="checkbox" id="auto" ${s.auto ? 'checked' : ''}>Englisch automatisch vorlesen</label><label for="net"><input type="checkbox" id="net" ${s.net !== false ? 'checked' : ''}>Online-Korrektur mit LanguageTool (Texte und Gespräche)</label><label for="kb"><input type="checkbox" id="kb" ${s.kb ? 'checked' : ''}>Mikrofon der Tastatur statt des Mikrofon-Knopfs</label></div><h2>Sicherung</h2><p>Dein Fortschritt liegt nur auf diesem Gerät, ganz ohne Konto. Speichere ab und zu eine Sicherung. Damit ziehst du auch auf ein anderes Gerät um.</p><div class="row"><button class="btn" data-a="backup">Sicherung speichern</button><label class="btn alt" for="restore">Sicherung laden<input type="file" id="restore" accept=".json,application/json"></label></div>${saveMsg ? `<p class="note" role="status">${esc(saveMsg)}</p>` : ''}<p class="mut">Spracherkennung und Vorlesen übernimmt dein Browser. Je nach Browser wird die Aufnahme dafür an dessen Hersteller geschickt.</p></div>`;
 }
 const welcome = () => `<header class="hero">${'<div class="wrap top"><h1>Next Stop English</h1></div>'}${bus('Willkommen')}</header><div class="wrap main"><h2>Wo möchtest du einsteigen?</h2><p>Du kannst das später jederzeit ändern. Alle Einheiten sind offen.</p><div class="modes">${[['a1-1', 'Ganz am Anfang', 'Ich kann kaum Englisch'], ['a2-1', 'Einfaches geht', 'Ich kann mich vorstellen und einkaufen'], ['b1-1', 'Ich komme zurecht', 'Ich erzähle von gestern und von Plänen'], ['b2-1', 'Schon recht gut', 'Ich will sicherer und genauer werden']].map(x => `<button data-a="begin" data-v="${x[0]}"><b>${x[1]}</b><span>${x[2]}</span></button>`).join('')}</div></div>`;
 
@@ -320,7 +361,7 @@ function drawEx() {
     if (ex.opts) h += `<div class="opts">${ex.opts.map((o, i) => `<button data-a="opt" data-v="${i}" ${off} class="${ex.pick === o ? 'sel' : ''}" ${ty !== 'pickde' ? 'lang="en"' : ''}>${esc(o)}</button>`).join('')}</div>`;
     if (ex.bank) h += `<div class="built" lang="en" aria-label="Dein Satz">${ex.used.map((b, i) => `<button data-a="un" data-v="${i}" ${off}>${esc(ex.bank[b])}</button>`).join('')}</div><div class="bank" lang="en">${ex.bank.map((w, i) => `<button data-a="tok" data-v="${i}" ${ex.used.includes(i) || fb ? 'disabled' : ''} class="${ex.used.includes(i) ? 'gone' : ''}">${esc(w)}</button>`).join('')}</div>`;
     if (/^(type|typew|listen)$/.test(ty)) h += `<textarea id="ans" rows="${ty === 'typew' ? 1 : 3}" lang="en" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Deine Antwort auf Englisch" placeholder="Auf Englisch schreiben" ${fb ? 'readonly' : ''}>${esc(ex.text || '')}</textarea>`;
-    if (/^(read|say)$/.test(ty)) h += canTalk() ? `<button class="mic" data-a="mic" ${off}>${ic('mic')}<span>Tippen und sprechen</span></button><p class="heard" id="heard" lang="en" aria-live="polite">${esc(ex.heard || '')}</p><p class="mut" id="mmsg">${esc(ex.mmsg || '')}</p>`
+    if (/^(read|say)$/.test(ty)) h += canTalk() ? `<button class="mic" data-a="mic" ${off}>${ic('mic')}<span>Tippen und sprechen</span></button><p class="heard" id="heard" lang="en" aria-live="polite">${esc(ex.heard || '')}</p><p class="mut" id="mmsg">${esc(ex.mmsg || '')}</p>${fb ? '' : '<button class="link" data-a="kb">Klappt nicht? Mikrofon der Tastatur nehmen</button>'}`
       : `<div class="kbd">${ic('mic')}<textarea id="ans" rows="2" lang="en" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="Gesprochener Satz" placeholder="Hier tippen, dann Mikrofon der Tastatur" ${fb ? 'readonly' : ''}>${esc(ex.text || '')}</textarea></div><p class="heard" id="live" lang="en"></p>${ex.mmsg ? `<p class="mut" role="status">${esc(ex.mmsg)}</p>` : ''}${KBHELP}`;
   }
   app.innerHTML = `<div class="ls"><div class="lh"><button class="ib" data-a="quit" aria-label="Lektion verlassen">${ic('x')}</button>${S.endless ? `<b>${S.ok} richtig</b>` : `<div class="track" role="progressbar" aria-label="Fortschritt der Lektion" aria-valuenow="${Math.round(donePart)}"><i style="width:${donePart}%"></i></div>`}</div>
@@ -416,14 +457,17 @@ const act = {
     f.ok = true; f.over = true; S.ok++; tick(); if (!x.retry) good(x.id); write(LSS, { ...S, i: S.i + 1, t: Date.now() }); drawFoot(x, item(x.id)); },
   cm: v => { co.mode = v; coErr = ''; coSave(); render(); }, topic: () => { co.topic++; co.res = null; coSave(); render(); }, essay: checkEssay,
   scene: v => { co.sc = +v; co.step = 0; co.tries = 0; co.msgs = []; co.draft = ''; coErr = ''; botSays(); }, leave: () => { hush(); co.sc = -1; co.msgs = []; co.draft = ''; coErr = ''; coSave(); render(); }, reveal: () => answer('', true),
-  backup: exportData,
+  backup: exportData, kb: () => { if (mic) { mic.end = () => {}; mic.on = () => {}; mic.stop(); mic = null; } srOff = true; mem.state.set.kb = true; mem.state.set.t = Date.now(); save(); ex.mmsg = ''; S ? drawEx() : render(); },
+  tton: async () => { diag.heard = ''; const ok = await speak('Hello! This is your English app. Can you hear me?'); diag.heard = ok ? 'ask' : 'fail'; if (view === 'fortschritt' && !S) render(); }, tyes: () => { diag.heard = 'yes'; render(); }, tno: () => { diag.heard = 'no'; render(); },
+  tmik: () => { if (!SR) { diag.micr = 'none'; return render(); } const was = srOff; if (!mic) { srOff = false; fails = 0; diag.said = ''; } talk(t => { diag.said = t; const e = $('#tsaid'); if (e) e.textContent = t; }, (a, err) => { diag.micr = diag.said ? 'yes' : err || 'silent'; if (diag.said) { srOff = false; mem.state.set.kb = false; mem.state.set.t = Date.now(); save(); } else srOff = was || srOff; if (view === 'fortschritt' && !S) render(); }); },
+  ttext: async () => { diag.text = 'wait'; render(); try { diag.text = (await online('This is a beatiful day.')).some(m => m.replacements[0].value === 'beautiful') ? 'yes' : 'leer'; } catch (e) { diag.text = e?.status ? 'Fehler ' + e.status : navigator.onLine ? 'blockiert' : 'offline'; } if (view === 'fortschritt' && !S) render(); },
   de: v => { co.msgs[+v].show = 1; render(); },
   send: () => { const t = co.draft.trim(); if (!t) return; if (mic) { mic.end = () => {}; mic.on = () => {}; mic.stop(); mic = null; } hush(); answer(t.slice(0, 400)); },
   cmic: () => !canTalk() ? ($('#draft').focus(), $('#cmsg').textContent = 'Drück jetzt die Mikrofon-Taste deiner Tastatur und sprich Englisch.') : talk(t => { co.draft = t; const d = $('#draft'); if (d) d.value = t; }, (a, err) => { coSave(); const m = $('#cmsg'); if (m) m.textContent = err ? MICMSG[err] : ''; })
 };
 document.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b && !b.disabled) act[b.dataset.a](b.dataset.v, b); });
 document.addEventListener('input', e => { const t = e.target; if (t.id === 'ans') { ex.text = t.value; if (/^(read|say)$/.test(S.q[S.i].type)) kbInput(t.value); const g = $('#go'); if (g) g.disabled = !t.value.trim(); } if (t.id === 'draft') { co.draft = t.value; coSave(); } if (t.id === 'essay') { co.essay = t.value; coSave(); } });
-document.addEventListener('change', e => { const t = e.target, s = mem.state.set; if (t.id === 'restore') return void (t.files[0] && importData(t.files[0])); if (t.id === 'goal') s.goal = +t.value; else if (t.id === 'start') { mem.state.start = t.value; open = null; } else if (t.id === 'speak' || t.id === 'auto' || t.id === 'net') s[t.id] = t.checked; else return; s.t = Date.now(); save('state'); render(); });
+document.addEventListener('change', e => { const t = e.target, s = mem.state.set; if (t.id === 'restore') return void (t.files[0] && importData(t.files[0])); if (t.id === 'goal') s.goal = +t.value; else if (t.id === 'start') { mem.state.start = t.value; open = null; } else if (t.id === 'speak' || t.id === 'auto' || t.id === 'net' || t.id === 'kb') { s[t.id] = t.checked; if (t.id === 'kb') { srOff = !SR || t.checked; fails = 0; } } else return; s.t = Date.now(); save('state'); render(); });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { if (e.target.id === 'ans') { e.preventDefault(); if (!e.repeat) check(); } else if (e.target.id === 'draft') { e.preventDefault(); act.send(); } else if (S && !e.target.closest('button,a')) { const g = $('#go'); if (g && !g.disabled) { e.preventDefault(); g.click(); } } }
   if (S && !fb && ex.opts && /^[1-4]$/.test(e.key) && ex.opts[e.key - 1]) act.opt(e.key - 1); });
 const route = () => { sub = ''; const v = location.hash.slice(1); view = ['lernen', 'ueben', 'coach', 'fortschritt'].includes(v) ? v : 'lernen'; hush(); msg = ''; if (S) { S = null; fb = null; sess(); } render(); scrollTo(0, 0); };

@@ -42,7 +42,7 @@ function compare(given, target) {
   for (let i = 0; i < g.length; i++) { if (g[i] === t[i]) continue;
     const a = g[i], b = t[i];
     const swap = a.length === b.length && [...a].sort().join('') === [...b].sort().join('') && lev(a, b) === 2;
-    if (b.length < 5 || LEX.has(a) || (a.startsWith(b) && a !== b + b.at(-1)) || b.startsWith(a) || /(s|d|ing)$/.test(a) !== /(s|d|ing)$/.test(b) || !(lev(a, b) === 1 || swap)) return 'no';
+    if (b.length < 5 || LEX.has(a) || (a.startsWith(b) && a !== b + b[b.length - 1]) || b.startsWith(a) || /(s|d|ing)$/.test(a) !== /(s|d|ing)$/.test(b) || !(lev(a, b) === 1 || swap)) return 'no';
     typos++; }
   return typos <= 1 + t.length / 6 ? 'typo' : 'no';
 }
