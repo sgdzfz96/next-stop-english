@@ -17,12 +17,19 @@ let mem = { state: { done: {}, days: {}, set: { goal: 30, speak: true, auto: tru
 const read = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 const write = (k, v) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 { const m = read(LS); if (m && m.state) mem = m; }
+/* Schlüssel und Texte aus einer Sicherungsdatei gelten als fremd: nur Erwartetes übernehmen */
+const okKey = k => /^[\w-]{1,40}$/.test(k) && !['__proto__', 'constructor', 'prototype'].includes(k);
+const str = (v, n) => String(v ?? '').slice(0, n), arr = v => Array.isArray(v) ? v : [];
+function cleanUnit(u) {
+  const c = { title: str(u?.title, 40), sub: str(u?.sub, 80), tip: arr(u?.tip).slice(0, 8).map(x => str(x, 400)), words: arr(u?.words).slice(0, 12).map(w => ({ en: str(w?.en, 80), de: str(w?.de, 100) })).filter(w => w.en && w.de), sents: arr(u?.sents).slice(0, 12).map(w => ({ en: str(w?.en, 240), de: str(w?.de, 300), alts: arr(w?.alts).slice(0, 5).map(x => str(x, 240)) })).filter(w => w.en && w.de) };
+  return c.title && c.words.length >= 5 && c.sents.length >= 8 ? c : null;
+}
 function merge(name, r) {
   if (name === 'state') { const s = mem.state;
-    for (const f of ['done', 'days']) for (const k in r[f] || {}) s[f][k] = Math.max(s[f][k] || 0, +r[f][k] || 0);
+    for (const f of ['done', 'days']) for (const k in r[f] || {}) if (okKey(k)) s[f][k] = Math.max(s[f][k] || 0, +r[f][k] || 0);
     if ((r.set?.t || 0) >= (s.set.t || 0)) { s.set = { goal: +r.set?.goal || 30, speak: r.set?.speak !== false, auto: r.set?.auto !== false, net: r.set?.net !== false, t: +r.set?.t || 0 }; if (BASE.some(u => u.id === r.start)) s.start = r.start; }
-  } else if (name === 'own') { for (const k in r.items || {}) if (/^\w+$/.test(k)) mem.own.items[k] ??= r.items[k]; }
-  else if (name.startsWith('cards-')) { const c = mem.cards[name.slice(6)] ??= {}; for (const k in r.c || {}) if (/^\w+$/.test(k) && (!c[k] || (r.c[k].s || 0) > (c[k].s || 0))) { const o = r.c[k]; c[k] = { b: +o.b || 0, w: +o.w || 0, m: +o.m || 0, d: +o.d || 0, s: +o.s || 0 }; if (/^[a-z]+$/.test(o.x || '')) c[k].x = o.x; } }
+  } else if (name === 'own') { for (const k in r.items || {}) { const o = r.items[k]; if (okKey(k) && o?.en && o.de && !mem.own.items[k]) mem.own.items[k] = { en: str(o.en, 300), de: str(o.de, 300), why: str(o.why, 400), alts: arr(o.alts).slice(0, 5).map(x => str(x, 240)), ...(o.mend ? { mend: 1 } : {}) }; } }
+  else if (name.startsWith('cards-')) { const c = mem.cards[name.slice(6)] ??= {}; for (const k in r.c || {}) if (okKey(k) && r.c[k] && (!c[k] || (r.c[k].s || 0) > (c[k].s || 0))) { const o = r.c[k]; c[k] = { b: +o.b || 0, w: +o.w || 0, m: +o.m || 0, d: +o.d || 0, s: +o.s || 0, u: +o.u || 0 }; if (/^[a-z]+$/.test(o.x || '')) c[k].x = o.x; } }
 }
 /* Sicherung: eine Datei statt eines Kontos */
 function exportData() {
@@ -30,9 +37,9 @@ function exportData() {
   const d = new Date(); a.download = `next-stop-english-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 async function importData(file) {
-  try { const o = JSON.parse(await file.text()); if (o.app !== LS || !o.mem?.state) throw 0; const m = o.mem;
-    merge('state', m.state); merge('own', m.own || {}); for (const u in m.cards || {}) if (/^[\w-]+$/.test(u)) merge('cards-' + u, { c: m.cards[u] });
-    (m.gen || []).forEach((u, i) => { if (!mem.gen[i] && u?.title && u.sents?.length && u.words?.length) mem.gen[i] = u; }); mem.gen = mem.gen.filter(Boolean); save(); saveMsg = 'Sicherung geladen. Dein Fortschritt ist wieder da.';
+  try { if (file.size > 8e6) throw 0; const o = JSON.parse(await file.text()); if (o.app !== LS || !o.mem?.state) throw 0; const m = o.mem;
+    merge('state', m.state); merge('own', m.own || {}); for (const u in m.cards || {}) if (okKey(u)) merge('cards-' + u, { c: m.cards[u] });
+    arr(m.gen).slice(mem.gen.length, 2000).every(u => { const c = cleanUnit(u); if (c) mem.gen.push(c); return c; }); save(); saveMsg = 'Sicherung geladen. Dein Fortschritt ist wieder da.';
   } catch { saveMsg = 'Diese Datei ist keine Sicherung dieser App.'; } render();
 }
 let saveMsg = '';
@@ -44,18 +51,18 @@ const units = () => BASE.concat(mem.gen.filter(Boolean).map((g, i) => genUnit(g,
 const genCache = new Map();
 function genUnit(g, i) { if (!genCache.has(g)) genCache.set(g, { id: 'c-' + (i + 1), level: 'Endlos', title: g.title, sub: g.sub, tip: g.tip,
   words: g.words.map(w => ({ kind: 'w', en: w.en, de: w.de, alts: [], gap: [] })), sents: g.sents.map(s => sentence(s.en, s.alts, s.de)) }); return genCache.get(g); }
-const unitOf = id => units().find(u => u.id === id);
+const unitOf = id => units().find(u => u.id === id) || EXTRA.find(u => u.id === id);
 function item(id) {
   const [u, k] = id.split(':');
   if (u === 'own') { const o = mem.own.items[k] || S?.extra?.[k]; return o && { ...sentence(o.en, o.alts || [], o.de), why: o.why, mend: o.mend }; }
-  const un = unitOf(u); return un && (k === 'tip' ? un : (k[0] === 'w' ? un.words : un.sents)[+k.slice(1)]);
+  const un = unitOf(u); return un && (k === 'tip' || k === 'tale' ? un : (k[0] === 'w' ? un.words : k[0] === 'q' ? un.quiz : un.sents)?.[+k.slice(1)]);
 }
 const card = id => { const [u, k] = id.split(':'); return mem.cards[u]?.[k]; };
 function setCard(id, c) { const [u, k] = id.split(':'); (mem.cards[u] ??= {})[k] = c; save('cards-' + u); }
 const allCards = () => Object.entries(mem.cards).flatMap(([u, cs]) => Object.entries(cs).map(([k, c]) => ({ id: u + ':' + k, ...c }))).filter(c => item(c.id));
 const mistakes = () => allCards().filter(c => c.m > 0).sort((a, b) => (b.w || 0) - (a.w || 0));
 const due = () => allCards().filter(c => !(c.m > 0) && c.d <= dayNo()).sort((a, b) => a.d - b.d);
-function good(id, now = Date.now()) { const c = { b: 0, w: 0, m: 0, ...card(id) }; c.b = Math.min(6, c.b + 1); c.m = Math.max(0, c.m - 1); c.d = dayNo() + (c.m ? 0 : STEP[c.b]); c.s = now; setCard(id, c); }
+function good(id, now = Date.now()) { const c = { b: 0, w: 0, m: 0, ...card(id) }; if (c.u !== dayNo()) { c.b = Math.min(6, c.b + 1); c.u = dayNo(); } c.m = Math.max(0, c.m - 1); c.d = dayNo() + (c.m ? 0 : Math.max(1, STEP[c.b])); c.s = now; setCard(id, c); }
 function bad(id, type) { const c = { b: 0, w: 0, m: 0, ...card(id) }; c.b = Math.max(0, c.b - 2); c.w++; c.m = 2; c.x = type; c.d = dayNo(); c.s = Date.now(); setCard(id, c); }
 function tick() { const d = dayNo(); mem.state.days[d] = (mem.state.days[d] || 0) + 1; save('state'); }
 function streak() { let d = dayNo(), n = 0; if (!mem.state.days[d]) d--; while (mem.state.days[d]) { n++; d--; } return n; }
@@ -120,7 +127,7 @@ const startIx = () => Math.max(0, BASE.findIndex(u => u.id === mem.state.start))
 function current() { const us = units(); return us.slice(startIx()).find(u => doneN(u) < 5) || us[us.length - 1]; }
 const LEVELS = { A1: 'Die Grundlagen', A2: 'Im Alltag zurechtkommen', B1: 'Frei erzählen', B2: 'Sicher und genau', Endlos: 'C1 und immer weiter' };
 const endless = () => units().slice(startIx()).every(u => doneN(u) === 5);
-let open = null, view = 'lernen', msg = '', wait = '';
+let sub = '', open = null, view = 'lernen', msg = '', wait = '';
 function bus(text) { const t = esc(text), fs = Math.min(15, 235 / Math.max(8, text.length)); return `<svg class="scene" viewBox="0 0 640 250" preserveAspectRatio="xMidYMax slice" role="img" aria-label="Roter Doppeldeckerbus mit Ziel ${t}">
 <defs><linearGradient id="red" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ec3a34"/><stop offset="1" stop-color="#c9181f"/></linearGradient><linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fff0b0"/><stop offset="1" stop-color="#ffd447"/></linearGradient></defs>
 <circle cx="535" cy="62" r="30" fill="#ffd21f"/>
@@ -137,6 +144,12 @@ ${[1, 2, 3, 4].map(i => `<rect x="${134 + i * 52}" y="136" width="44" height="32
 <rect x="180" y="101" width="248" height="20" rx="3" fill="#10131a"/><text x="304" y="116" text-anchor="middle" font-family="Hammersmith One,sans-serif" font-size="${fs}" fill="#ffd21f">${t}</text>
 ${[206, 384].map(x => `<circle cx="${x}" cy="204" r="20" fill="#10131a"/><circle cx="${x}" cy="204" r="9" fill="#c4cad6"/>`).join('')}<circle cx="440" cy="186" r="5" fill="#fff0b0"/></g></svg>`; }
 
+function dayPlan() {
+  const p = planDone(), n = Math.min(8, mistakes().length) + Math.min(12, due().length), t = thirdStep(), cur = current(), end = endless();
+  const rows = [['r', 'review', 'Wiederholen', n ? plural(n, 'Karte ist', 'Karten sind') + ' heute dran' : allCards().length ? 'Nichts offen, dein Gedächtnis hat Pause' : 'Ab morgen, wenn du etwas gelernt hast', !n], ['l', 'cta', 'Neue Lektion', end ? 'Nächste Einheit der Endlos-Linie' : cur.title + ', Lektion ' + (doneN(cur) + 1), false], ['s', 'third', 'Hören und sprechen', t.name, false]];
+  const ok = rows.filter(r => p[r[0]] || (r[0] === 'r' && r[4] && allCards().length)).length;
+  return `<section class="plan"><h2>${ok === 3 ? 'Tagesplan geschafft' : 'Dein Tagesplan'}</h2>${rows.map(([k, a, b, c, off]) => { const d = p[k] || (k === 'r' && off && allCards().length); return `<button data-a="${a}" ${off ? 'disabled' : ''} class="${d ? 'did' : ''}"><span class="box">${d ? ic('check') : ''}</span><span><b>${b}</b><small>${esc(c)}</small></span></button>`; }).join('')}</section>`;
+}
 function tipHtml(u) { return u.tip.map(l => /^>/.test(l) ? (([a, b]) => `<p class="ex"><b lang="en">${esc(a.trim())}</b>${b ? ` <span>${esc(b.trim())}</span>` : ''}</p>`)(l.slice(1).split('=')) : `<p>${esc(l)}</p>`).join(''); }
 function home() {
   const cur = current(), k = doneN(cur), end = endless(), m = mistakes().length, us = units(), t = today(), g = mem.state.set.goal;
@@ -148,14 +161,19 @@ function home() {
       ${L === 'Endlos' ? `<li class="more"><p>${true ? 'Hier entstehen auf Knopfdruck immer neue Einheiten auf C1-Niveau. Die Linie hat kein Ende.' : ''}</p>${true ? `<button class="btn" data-a="gen" ${wait ? 'disabled' : ''}>${wait === 'gen' ? 'Neue Einheit entsteht …' : 'Neue Einheit erzeugen'}</button>` : ''}</li>` : ''}</ol></details>`; }).join('');
   return `<header class="hero"><div class="wrap top"><h1>Next Stop English</h1><div class="figs"><span><b>${streak()}</b> ${streak() === 1 ? 'Tag' : 'Tage'} in Folge</span><span><b>${t}</b> von ${g} heute</span></div></div>${bus(end ? 'Endlos' : cur.title)}</header>
   <div class="cta"><div class="wrap"><div><b>${end ? 'Weiter auf der Endlos-Linie' : esc(cur.title)}</b><span>${end ? 'Die nächste Einheit wartet schon' : `Lektion ${k + 1} von 5: ${LESSONS[k]}`}</span></div>${end ? `<button class="btn" data-a="gen" ${wait ? 'disabled' : ''}>${wait === 'gen' ? 'Entsteht gerade …' : 'Nächste Einheit'}</button>` : `<button class="btn" data-a="lesson" data-v="${cur.id}" data-k="${k}">Losfahren</button>`}</div></div>
-  <div class="wrap main">${msg ? `<p class="note" role="status">${esc(msg)}</p>` : ''}${m ? `<button class="fix" data-a="fix">${ic('redo')}<span><b>${plural(m, 'Fehler wartet', 'Fehler warten')} auf dich</b><small>Jeder verschwindet, sobald du ihn zweimal richtig hast</small></span></button>` : ''}${lv}</div>`;
+  <div class="wrap main">${msg ? `<p class="note" role="status">${esc(msg)}</p>` : ''}${dayPlan()}${lv}</div>`;
 }
 
 /* ---------- Üben ---------- */
+function shelf(kind) {
+  const [title, text, list] = { voc: ['Wortschatz', 'Je Thema zwölf Wörter, jedes in einem Satz.', PACKS], tale: ['Geschichten', 'Lesen, hören, verstehen.', TALES], snd: ['Aussprache', 'Die Laute, über die Deutschsprachige stolpern.', SAYS] }[kind];
+  return `<div class="band"><div class="wrap"><button class="back" data-a="sub" data-v="">Zurück</button><h1>${title}</h1><p>${text}</p></div></div><div class="wrap main">${kind === 'voc' ? list.map(u => { const d = Math.min(4, doneN(u)); return `<section class="pack"><h2>${esc(u.title)} <small>${u.level}</small></h2><div class="lessons">${ROUNDS.map((n, i) => `<button data-a="pack" data-v="${u.id}" data-k="${i}" class="${i < d ? 'did' : i === d ? 'nxt' : ''}">${i < d ? ic('check') : ''}${n}</button>`).join('')}</div></section>`; }).join('') : `<div class="modes">${list.map(u => `<button data-a="${kind === 'tale' ? 'story' : 'sound'}" data-v="${u.id}"><b>${esc(u.title)}</b><span>${[u.level, doneN(u) ? 'erledigt' : ''].filter(Boolean).join(', ') || 'neu'}</span></button>`).join('')}</div>`}</div>`;
+}
 function practice() {
+  if (sub) return shelf(sub);
   const m = mistakes(), d = due().length, n = allCards().length;
   const rows = [['fix', 'Fehler wiederholen', m.length ? plural(m.length, 'offener Fehler', 'offene Fehler') : 'Keine offenen Fehler', !m.length], ['due', 'Auffrischen', d ? plural(d, 'Karte ist', 'Karten sind') + ' heute fällig' : 'Heute ist nichts mehr fällig', !d], ['mix', 'Mix-Runde ohne Ende', n ? 'Quer durch alles, was du kennst, Schwaches zuerst' : 'Ab der ersten Lektion', !n], ['ears', 'Nur hören', 'Englisch verstehen und aufschreiben', !n || !canHear()], ['mouth', 'Nur sprechen', 'Laut übersetzen und nachsprechen', !n], ['pen', 'Nur schreiben', 'Vom Deutschen ins Englische', !n]];
-  return `<div class="band"><div class="wrap"><h1>Üben</h1><p>Was du falsch hattest, kommt so lange wieder, bis es sitzt.</p></div></div><div class="wrap main"><div class="modes">${rows.map((r, i) => `<button data-a="${r[0]}" ${r[3] ? 'disabled' : ''} class="${i === 0 && m.length ? 'hot' : ''}"><b>${r[1]}</b><span>${r[2]}</span></button>`).join('')}</div>
+  return `<div class="band"><div class="wrap"><h1>Üben</h1><p>Was du falsch hattest, kommt so lange wieder, bis es sitzt.</p></div></div><div class="wrap main"><div class="modes three">${[['voc', 'Wortschatz', PACKS.length * 12 + ' Wörter nach Themen'], ['tale', 'Geschichten', 'Lesen und Hörverstehen'], ['snd', 'Aussprache', 'th, w, r und andere Fallen']].map(x => `<button data-a="sub" data-v="${x[0]}"><b>${x[1]}</b><span>${x[2]}</span></button>`).join('')}</div><h2>Wiederholen und vertiefen</h2><div class="modes">${rows.map((r, i) => `<button data-a="${r[0]}" ${r[3] ? 'disabled' : ''} class="${i === 0 && m.length ? 'hot' : ''}"><b>${r[1]}</b><span>${r[2]}</span></button>`).join('')}</div>
   <h2>Deine offenen Fehler</h2>${m.length ? `<ul class="list">${m.slice(0, 40).map(c => { const it = item(c.id); return `<li><button class="ib" data-a="say" data-v="${esc(it.en)}" aria-label="Anhören">${ic('sound')}</button><div><b lang="en">${esc(it.en)}</b><span>${esc(it.de)}</span></div><i>noch ${c.m}×</i></li>`; }).join('')}</ul>` : '<p class="mut">Hier sammeln sich Sätze und Wörter, die du verwechselst. Im Moment ist alles richtig.</p>'}</div>`;
 }
 
@@ -187,7 +205,7 @@ function answer(text, giveUp) {
   co.msgs.push({ r: 'u', t: text || '…', fix: exact ? null : { right: got ? near : models[0], why: got ? 'Das Wichtigste ist drin. Vergleiche mit:' : 'So sagst du es:' } });
   const msg = co.msgs[co.msgs.length - 1]; if (!exact && text) checkReply(msg);
   if (got) tick(); else addOwn(models[0], st[4], '');
-  co.step++; botSays();
+  co.step++; if (!DLG[co.sc][2][co.step]) mark('s'); botSays();
 }
 const KINDS = { TYPOS: 'Rechtschreibung', GRAMMAR: 'Grammatik', PUNCTUATION: 'Zeichensetzung', CASING: 'Groß- und Kleinschreibung', CONFUSED_WORDS: 'Verwechseltes Wort', FALSE_FRIENDS: 'Falscher Freund', COLLOCATIONS: 'Feste Wortverbindung', STYLE: 'Stil', REDUNDANCY: 'Überflüssiges Wort', TYPOGRAPHY: 'Schreibweise' };
 /* Korrekturen von hinten nach vorne einsetzen; from..to begrenzt auf einen Satz */
@@ -221,12 +239,14 @@ async function checkReply(msg) {
 }
 
 /* ---------- Fortschritt ---------- */
+function weakUnits() { return units().map(u => [u, Object.values(mem.cards[u.id] || {}).reduce((a, c) => a + (c.w || 0), 0)]).filter(x => x[1] > 1).sort((a, b) => b[1] - a[1]).slice(0, 3); }
 function progress() {
   const cs = allCards(), safe = cs.filter(c => c.b >= 3 && !c.m).length, d = dayNo(), week = [...Array(7).keys()].map(i => d - 6 + i), g = mem.state.set.goal, max = Math.max(g, ...week.map(x => mem.state.days[x] || 0));
   const s = mem.state.set;
-  return `<div class="band"><div class="wrap"><h1>Fortschritt</h1><div class="nums"><span><b>${streak()}</b>${streak() === 1 ? 'Tag' : 'Tage'} in Folge</span><span><b>${cs.length}</b>Karten kennengelernt</span><span><b>${safe}</b>davon sicher</span></div></div></div><div class="wrap main">
+  return `<div class="band"><div class="wrap"><h1>Fortschritt</h1><div class="nums"><span><b>${streak()}</b>${streak() === 1 ? 'Tag' : 'Tage'} in Folge</span><span><b>${cs.length}</b>Karten kennengelernt</span><span><b>${safe}</b>an mehreren Tagen gekonnt</span></div></div></div><div class="wrap main">
   <h2>Richtige Antworten in den letzten 7 Tagen</h2><div class="week">${week.map(x => { const v = mem.state.days[x] || 0; return `<div><i>${v}</i><span class="${v >= g ? 'hit' : ''}" style="height:${Math.max(2, v / max * 120)}px"></span><small>${new Date(x * 864e5).toLocaleDateString('de-AT', { weekday: 'short', timeZone: 'UTC' })}</small></div>`; }).join('')}</div>
   <h2>Deine Linie</h2><div class="lv">${Object.keys(LEVELS).slice(0, 4).map(L => { const us = BASE.filter(u => u.level === L), p = us.reduce((a, u) => a + doneN(u), 0) / us.length / 5 * 100; return `<div class="${L}"><b>${L}</b><span><i style="width:${p}%"></i></span><em>${Math.round(p)} %</em></div>`; }).join('')}</div>
+  ${weakUnits().length ? `<h2>Hier hakt es noch</h2><p>Am häufigsten falsch lagst du bei diesen Themen. Ein Tipp startet acht neue Sätze dazu.</p><div class="modes">${weakUnits().map(([u, n]) => `<button data-a="weak" data-v="${u.id}"><b>${esc(u.title)}</b><span>${esc(u.sub)}, ${plural(n, 'Fehler', 'Fehler')}</span></button>`).join('')}</div>` : ''}
   <h2>Einstellungen</h2><div class="sets"><label for="goal">Tagesziel<select id="goal">${[15, 30, 50, 80].map(v => `<option value="${v}" ${v === g ? 'selected' : ''}>${v} richtige Antworten</option>`).join('')}</select></label>
   <label for="start">Einstieg<select id="start">${BASE.filter((u, i) => i % 8 === 0).map(u => `<option value="${u.id}" ${u.id === mem.state.start ? 'selected' : ''}>${u.level}</option>`).join('')}</select></label>
   <label for="speak"><input type="checkbox" id="speak" ${s.speak ? 'checked' : ''}>Sprechübungen in Lektionen</label><label for="auto"><input type="checkbox" id="auto" ${s.auto ? 'checked' : ''}>Englisch automatisch vorlesen</label><label for="net"><input type="checkbox" id="net" ${s.net !== false ? 'checked' : ''}>Online-Korrektur mit LanguageTool (Texte und Gespräche)</label></div><h2>Sicherung</h2><p>Dein Fortschritt liegt nur auf diesem Gerät, ganz ohne Konto. Speichere ab und zu eine Sicherung. Damit ziehst du auch auf ein anderes Gerät um.</p><div class="row"><button class="btn" data-a="backup">Sicherung speichern</button><label class="btn alt" for="restore">Sicherung laden<input type="file" id="restore" accept=".json,application/json"></label></div>${saveMsg ? `<p class="note" role="status">${esc(saveMsg)}</p>` : ''}<p class="mut">Spracherkennung und Vorlesen übernimmt dein Browser. Je nach Browser wird die Aufnahme dafür an dessen Hersteller geschickt.</p></div>`;
@@ -248,7 +268,7 @@ function render() {
 let S = null, fb = null, wasView = '';
 function begin(q, title, o = {}) {
   if (!mem.state.set.speak && o.mode !== 'mouth') q = q.map(x => x.type === 'say' ? { ...x, type: 'type' } : x.type === 'read' ? { ...x, type: 'bank' } : x);
-  if (!canHear()) q = q.map(x => /^listen/.test(x.type) ? { ...x, type: 'type' } : x);
+  if (!canHear()) q = q.filter(x => x.type !== 'hear').map(x => /^listen/.test(x.type) ? { ...x, type: 'type' } : x);
   S = { q, i: 0, title, ok: 0, total: q.length, miss: [], extra: {}, ...o }; fb = null; msg = ''; wasView = view; next(true);
 }
 function sess() { write(LSS, S && !S.end ? { ...S, t: Date.now() } : null); }
@@ -257,17 +277,23 @@ function next(first) {
   if (S.i >= S.q.length) { if (S.endless) { S.q.push(...pickMix(10)); } if (S.i >= S.q.length) return finish(); }
   while (S.i < S.q.length && !item(S.q[S.i].id)) S.i++; if (S.i >= S.q.length) return finish();
   sess(); drawEx(); scrollTo(0, 0);
-  const x = S.q[S.i], it = item(x.id); if (/^listen/.test(x.type) || (x.type === 'intro' && mem.state.set.auto)) speak(it.en);
+  const x = S.q[S.i], it = item(x.id); if (/^(listen|hear)/.test(x.type) || (x.type === 'intro' && mem.state.set.auto)) speak(it.en);
 }
+const planDone = () => { const p = mem.state.plan; return p?.d === dayNo() ? p : { d: dayNo() }; };
+function mark(k) { mem.state.plan = { ...planDone(), [k]: 1 }; save(); }
+function thirdStep() { const d = dayNo(), t = TALES.find(u => !doneN(u)) || TALES[d % TALES.length], p = SAYS.find(u => !doneN(u)) || SAYS[d % SAYS.length];
+  return [{ id: t.id, name: 'Geschichte: ' + t.title }, { id: p.id, name: 'Aussprache: ' + p.title }, { id: 'dlg', name: 'Ein Gespräch führen' }][d % 3]; }
 function finish() {
-  const u = S.unit; if (u) { mem.state.done[u] = Math.max(mem.state.done[u] || 0, Math.min(5, S.k + 1)); save('state'); open = null; }
+  if (S.step) mark(S.step); else if (S.unit && !S.unit.startsWith('v-')) mark('l');
+  const u = S.unit; if (u) { mem.state.done[u] = Math.max(mem.state.done[u] || 0, Math.min(5, S.k + 1)); save('state'); if (!/^(v|st|p)-/.test(u)) open = null; }
   S.end = true; sess(); drawEx(); scrollTo(0, 0);
 }
 let ex = {};
-const ASK = { intro: 'Neues Wort', pick: 'Wie heißt das auf Englisch?', pickde: 'Was bedeutet das?', typew: 'Schreib es auf Englisch', match: 'Finde die Paare', bank: 'Bau den Satz auf Englisch', gap: 'Was fehlt?', listenbank: 'Was hörst du?', listen: 'Schreib, was du hörst', type: 'Übersetze ins Englische', read: 'Lies laut vor', say: 'Sag es auf Englisch', tip: 'So funktioniert es' };
+const ASK = { intro: 'Neues Wort', pick: 'Wie heißt das auf Englisch?', pickde: 'Was bedeutet das?', typew: 'Schreib es auf Englisch', match: 'Finde die Paare', bank: 'Bau den Satz auf Englisch', gap: 'Was fehlt?', listenbank: 'Was hörst du?', listen: 'Schreib, was du hörst', type: 'Übersetze ins Englische', read: 'Lies laut vor', say: 'Sag es auf Englisch', tip: 'So funktioniert es', tale: 'Lies und hör zu', quiz: 'Was stimmt?', hear: 'Welches Wort hörst du?' };
 function pool(id) { const u = unitOf(id.split(':')[0]); if (u) return u; const ex = Object.values(S?.extra || {}); return { words: BASE[0].words, sents: ex.length > 3 ? ex.map(s => sentence(s.en, [], s.de)) : BASE[4].sents }; }
 function setup(x, it) {
   if (ex.ready) return; ex.ready = true;
+  if (x.type === 'quiz' || x.type === 'hear') ex.opts = shuffle(it.opts);
   if (x.type === 'pick' || x.type === 'pickde') { const f = x.type === 'pick' ? 'en' : 'de', o = pool(x.id).words.filter(w => w.de !== it.de && w.en !== it.en); ex.opts = shuffle([it[f], ...shuffle(o).slice(0, 3).map(w => w[f])]); }
   if (x.type === 'gap') { if (!it.gap.length) return void (x.type = 'bank', ex.ready = false, setup(x, it)); const all = [...new Set(pool(x.id).sents.flatMap(s => s.gap.length === it.gap.length ? s.gap.join(' … ') : []))]; const a = it.gap.join(' … ');
     let others = all.filter(o => norm(o).join() !== norm(a).join() && judge(fill(it, o), it) === 'no'); if (others.length < 2 && it.gap.length > 1) { x.type = 'bank'; ex.ready = false; return setup(x, it); }
@@ -284,11 +310,12 @@ function drawEx() {
   const donePart = S.endless ? 0 : Math.min(100, S.i / S.q.length * 100);
   let h = '';
   if (ty === 'tip') h = `<div class="tip"><h2>${esc(it.title)}</h2>${tipHtml(it)}</div>`;
-  else if (ty === 'intro') h = `<div class="new">${soundBtns(it.en)}<p class="bigw" lang="en">${esc(it.en)}</p><p class="de">${esc(it.de)}</p><p class="mut">Hör zu und sprich es laut nach.</p></div>`;
+  else if (ty === 'tale') h = `<div class="tip"><h2>${esc(it.title)}</h2>${canHear() ? '<button class="btn alt" data-a="tale">Ganze Geschichte anhören</button>' : ''}<p class="mut">Tippe auf einen Satz, um ihn zu hören und die Übersetzung zu sehen.</p>${it.sents.map((q, i) => `<button class="ln" data-a="line" data-v="${i}"><span lang="en">${esc(q.en)}</span>${ex.shown?.includes(i) ? `<small>${esc(q.de)}</small>` : ''}</button>`).join('')}</div>`;
+  else if (ty === 'intro') h = `<div class="new">${soundBtns(it.en)}<p class="bigw" lang="en">${esc(it.en)}</p><p class="de">${esc(it.de)}</p>${it.ex ? `<p class="ex" lang="en">${esc(strip(it.ex))}</p>` : ''}<p class="mut">Hör zu und sprich es laut nach.</p></div>`;
   else if (ty === 'match') h = `<div class="match">${['l', 'r'].map(s => `<div>${ex[s].map(id => `<button data-a="pair" data-s="${s}" data-v="${id}" class="${ex.hit.includes(id) ? 'gone' : ex.sel === s + id ? 'sel' : ''}" ${ex.hit.includes(id) ? 'disabled' : ''} ${s === 'l' ? 'lang="en"' : ''}>${esc(item(id)[s === 'l' ? 'en' : 'de'])}</button>`).join('')}</div>`).join('')}</div>`;
   else {
     const showEn = ty === 'pickde' || ty === 'read';
-    h = /^listen/.test(ty) ? `<div class="prompt">${soundBtns(it.en)}</div>` : ty === 'pickde' ? `<div class="prompt">${soundBtns(it.en)}<p class="bigw" lang="en">${esc(it.en)}</p></div>` : ty === 'read' ? `<div class="prompt">${soundBtns(it.en)}<p class="bigs" lang="en">${ex.heard ? hits(ex.heard, it.en).words.map(w => `<span class="${w.ok ? 'y' : 'n'}">${esc(w.w)}</span>`).join(' ') : esc(it.en)}</p><p class="de">${esc(it.de)}</p></div>` : `<div class="prompt"><p class="bigs">${esc(it.de)}</p></div>`;
+    h = /^(listen|hear)/.test(ty) ? `<div class="prompt">${soundBtns(it.en)}</div>` : ty === 'pickde' ? `<div class="prompt">${soundBtns(it.en)}<p class="bigw" lang="en">${esc(it.en)}</p></div>` : ty === 'read' ? `<div class="prompt">${soundBtns(it.en)}<p class="bigs" lang="en">${ex.heard ? hits(ex.heard, it.en).words.map(w => `<span class="${w.ok ? 'y' : 'n'}">${esc(w.w)}</span>`).join(' ') : esc(it.en)}</p><p class="de">${esc(it.de)}</p></div>` : `<div class="prompt"><p class="bigs">${esc(it.de)}</p></div>`;
     if (ty === 'gap') { const v = ex.pick; let n = 0; const p = v?.split(' … '); h += `<p class="gapline" lang="en">${it.raw.split(/(\[.+?\])/).map(s => s[0] === '[' ? `<u>${p ? esc(p[n++]) : '&nbsp;'}</u>` : esc(s)).join('')}</p>`; }
     if (ex.opts) h += `<div class="opts">${ex.opts.map((o, i) => `<button data-a="opt" data-v="${i}" ${off} class="${ex.pick === o ? 'sel' : ''}" ${ty !== 'pickde' ? 'lang="en"' : ''}>${esc(o)}</button>`).join('')}</div>`;
     if (ex.bank) h += `<div class="built" lang="en" aria-label="Dein Satz">${ex.used.map((b, i) => `<button data-a="un" data-v="${i}" ${off}>${esc(ex.bank[b])}</button>`).join('')}</div><div class="bank" lang="en">${ex.bank.map((w, i) => `<button data-a="tok" data-v="${i}" ${ex.used.includes(i) || fb ? 'disabled' : ''} class="${ex.used.includes(i) ? 'gone' : ''}">${esc(w)}</button>`).join('')}</div>`;
@@ -300,16 +327,16 @@ function drawEx() {
   <div class="card"><p class="ask">${x.retry ? '<em>Noch einmal</em>' : x.review ? '<em>Wiederholung</em>' : ''}${it.mend && /^(type|say|bank)$/.test(ty) ? 'Verbessere den Satz' : ASK[ty]}</p>${h}</div></div>`;
   drawFoot(x, it); if (!fb && /^(type|typew|listen)$/.test(ty) && matchMedia('(pointer:fine)').matches) { const a = $('#ans'); a.focus(); a.setSelectionRange(a.value.length, a.value.length); }
 }
-const hasAns = x => x.type === 'gap' || /^pick/.test(x.type) ? ex.pick : /bank$/.test(x.type) ? ex.used.length : (ex.text || '').trim();
+const hasAns = x => x.type === 'gap' || /^(pick|quiz|hear)/.test(x.type) ? ex.pick : /bank$/.test(x.type) ? ex.used.length : (ex.text || '').trim();
 function drawFoot(x, it) {
   const ty = x.type;
   if (fb) { const h = !fb.ok && fb.given && it.kind === 's' ? bestHits(fb.given, it, /^(listen|read)/.test(ty)) : null, sol = h ? h.t : it.en;
     foot.innerHTML = `<div class="fb ${fb.ok ? 'yes' : 'no'}" role="status"><div class="wrap"><b class="t">${fb.ok ? (fb.typo ? 'Fast perfekt, achte auf die Schreibweise' : fb.over ? 'Als richtig gezählt' : ['Richtig!', 'Genau so!', 'Sehr gut!'][S.i % 3]) : 'Noch nicht ganz'}</b>
-    ${ty === 'match' ? '' : `<p class="sol" lang="en">${h && ty !== 'gap' ? h.words.map(w => w.ok ? esc(w.w) : `<mark>${esc(w.w)}</mark>`).join(' ') : esc(sol)}</p><p>${esc(it.de)}</p>`}${it.why && !fb.ok ? `<p>${esc(it.why)}</p>` : ''}${fb.diag ? `<p class="why">${esc(fb.diag)}</p>` : ''}${fb.ok ? '' : '<p class="sm">Kommt am Ende der Lektion wieder.</p>'}${fb.why ? `<p class="why">${esc(fb.why)}</p>` : ''}
-    <div class="row">${ty !== 'match' && canHear() ? `<button class="link" data-a="say" data-v="${esc(sol)}">Anhören</button>` : ''}${!fb.ok && !fb.why && ty !== 'match' && unitOf(x.id.split(':')[0]) ? `<button class="link" data-a="why" ${fb.wait ? 'disabled' : ''}>${fb.wait === 'why' ? 'Claude erklärt …' : 'Warum?'}</button>` : ''}${!fb.ok && /^(type|typew|say|bank)$/.test(ty) && fb.given && !fb.judged ? `<button class="link" data-a="also" ${fb.wait ? 'disabled' : ''}>Trotzdem als richtig zählen</button>` : ''}<button class="btn" data-a="next" id="go">Weiter</button></div></div></div>`;
+    ${ty === 'match' ? '' : `<p class="sol" lang="en">${h && ty !== 'gap' ? h.words.map(w => w.ok ? esc(w.w) : `<mark>${esc(w.w)}</mark>`).join(' ') : esc(sol)}</p><p>${esc(it.de)}</p>`}${it.why && !fb.ok ? `<p>${esc(it.why)}</p>` : ''}${fb.diag ? `<p class="why">${esc(fb.diag)}</p>` : ''}${fb.ok ? '' : '<p class="sm">Kommt gleich noch einmal.</p>'}${fb.why ? `<p class="why">${esc(fb.why)}</p>` : ''}
+    <div class="row">${ty !== 'match' && canHear() ? `<button class="link" data-a="say" data-v="${esc(sol)}">Anhören</button>` : ''}${!fb.ok && !fb.why && ty !== 'match' && unitOf(x.id.split(':')[0])?.tip.length ? `<button class="link" data-a="why" ${fb.wait ? 'disabled' : ''}>Warum?</button>` : ''}${!fb.ok && /^(type|typew|say|bank)$/.test(ty) && fb.given && !fb.judged ? `<button class="link" data-a="also" ${fb.wait ? 'disabled' : ''}>Trotzdem als richtig zählen</button>` : ''}<button class="btn" data-a="next" id="go">Weiter</button></div></div></div>`;
     $('#go').focus({ preventScroll: true }); return; }
   const talkEx = /^(read|say)$/.test(ty); let b = '';
-  if (ty === 'tip' || ty === 'intro') b = '<button class="btn" data-a="next" id="go">Weiter</button>';
+  if (/^(tip|intro|tale)$/.test(ty)) b = '<button class="btn" data-a="next" id="go">Weiter</button>';
   else if (ty === 'match') b = '';
   else if (talkEx) b = `<button class="link" data-a="mute">Kann gerade nicht sprechen</button>${canTalk() ? '' : `<button class="btn" data-a="check" id="go" ${hasAns(x) ? '' : 'disabled'}>Prüfen</button>`}`;
   else b = `<button class="link" data-a="idk">Weiß ich nicht</button><button class="btn" data-a="check" id="go" ${hasAns(x) ? '' : 'disabled'}>Prüfen</button>`;
@@ -318,17 +345,17 @@ function drawFoot(x, it) {
 }
 function result(ok, given, o = {}) {
   if (fb) return; const x = S.q[S.i], before = card(x.id) ? clone(card(x.id)) : null; fb = { ok, given, before, ...o }; if (!ok && given && item(x.id).kind === 's') fb.diag = diagnose(given, bestHits(given, item(x.id), /^(listen|read)/.test(x.type)).t);
-  if (ok) { S.ok++; tick(); if (!x.retry && x.type !== 'match') good(x.id); else if (x.retry && x.type !== 'match') { const c = card(x.id); if (c) { c.s = Date.now(); setCard(x.id, c); } } }
+  if (ok) { S.ok++; tick(); if (item(x.id).kind === 'q') {} else if (!x.retry && x.type !== 'match') good(x.id); else if (x.retry && x.type !== 'match') { const c = card(x.id); if (c) { c.s = Date.now(); setCard(x.id, c); } } }
   else { const [u, k] = x.id.split(':'); if (u === 'own' && !mem.own.items[k] && S.extra[k]) { mem.own.items[k] = S.extra[k]; save('own'); }
-    if (x.type !== 'match') bad(x.id, x.type); if (!S.miss.includes(x.id)) S.miss.push(x.id); S.q.push({ ...x, retry: true }); }
+    if (x.type !== 'match' && item(x.id).kind !== 'q') bad(x.id, x.type); if (!S.miss.includes(x.id)) S.miss.push(x.id); const n = S.i + 4; if (!x.retry && S.q.length > n) S.q.push({ ...x, retry: true }); S.q.splice(Math.min(n, S.q.length), 0, { ...x, retry: true }); }
   /* Neu laden nach der Antwort darf sie nicht doppelt zählen */
   write(LSS, { ...S, i: S.i + 1, t: Date.now() }); hush(); drawEx();
-  if (ok && mem.state.set.auto && !/^(listen|read|match|pickde)/.test(x.type)) speak(item(x.id).en);
+  if (ok && mem.state.set.auto && !/^(listen|read|match|pickde|quiz|hear)/.test(x.type)) speak(item(x.id).en);
 }
 function check() {
   const x = S.q[S.i], it = item(x.id); if (fb || !hasAns(x)) return;
   if (/^(read|say)$/.test(x.type)) { clearTimeout(kbTimer); return heard([ex.text]); }
-  if (x.type === 'pick') return result(ex.pick === it.en, ex.pick); if (x.type === 'pickde') return result(ex.pick === it.de, '');
+  if (/^(pick|quiz|hear)$/.test(x.type)) return result(ex.pick === it.en, ex.pick); if (x.type === 'pickde') return result(ex.pick === it.de, '');
   if (x.type === 'gap') return result(ex.pick === it.gap.join(' … '), fill(it, ex.pick));
   const g = ex.bank ? ex.used.map(i => ex.bank[i]).join(' ') : ex.text, r = judge(g, it, /^listen/.test(x.type)); result(r !== 'no', g, { typo: r === 'typo' && !ex.bank });
 }
@@ -365,9 +392,18 @@ const act = {
     ss.forEach((s, i) => { extra['n' + Date.now().toString(36) + i] = s; });
     const ks = Object.keys(extra); [ks.slice(0, 4), ks.slice(4)].forEach(g => { g.forEach(k => q.push({ id: 'own:' + k, type: 'bank' })); shuffle(g).forEach((k, i) => q.push({ id: 'own:' + k, type: ['type', 'say', 'listen', 'gap'][i % 4] })); });
     begin(q, u.title, { extra }); },
+  tale: async () => { const at = S, i = S.i, n = ++ex.run || (ex.run = 1); for (const s of item(S.q[S.i].id).sents) { if (S !== at || S.i !== i || ex.run !== n) return; await speak(s.en, .9); } },
+  line: v => { ex.run = (ex.run || 0) + 1; (ex.shown ??= []).includes(+v) || ex.shown.push(+v); speak(item(S.q[S.i].id).sents[+v].en, .9); const y = scrollY; drawEx(); scrollTo(0, y); },
+  sub: v => { sub = v; render(); scrollTo(0, 0); },
+  pack: (v, e) => begin(packPlan(unitOf(v), +e.dataset.k), unitOf(v).title, { unit: v, k: +e.dataset.k }),
+  story: v => begin(talePlan(unitOf(v)), unitOf(v).title, { unit: v, k: 4, step: 's' }), sound: v => begin(soundPlan(unitOf(v)), unitOf(v).title, { unit: v, k: 4, step: 's' }),
+  review: () => begin(asQ([...mistakes().slice(0, 8), ...due().slice(0, 12)]), 'Wiederholen', { step: 'r' }),
+  third: () => { const t = thirdStep(); if (t.id === 'dlg') { co.mode = 'chat'; co.sc = -1; coSave(); location.hash = 'coach'; } else act[t.id.startsWith('st') ? 'story' : 'sound'](t.id); },
+  cta: () => $('.cta .btn').click(),
+  weak: v => act.fresh(v),
   say: v => speak(v), slow: v => speak(v, .7), next: () => { if (S.info) { S = null; render(); } else next(); },
   quit: () => { hush(); if (mic) { mic.end = () => {}; mic.stop(); mic = null; } if (S.endless && S.ok) { S.i = S.q.length; S.total = S.ok + S.miss.length; return finish(); } S = null; fb = null; sess(); render(); }, done: () => { S = null; fb = null; render(); scrollTo(0, 0); },
-  opt: v => { ex.pick = ex.opts[+v]; const x = S.q[S.i]; if (x.type === 'pickde' || x.type === 'pick') check(); else drawEx(); },
+  opt: v => { ex.pick = ex.opts[+v]; const x = S.q[S.i]; if (/^(pickde|pick|quiz|hear)$/.test(x.type)) check(); else drawEx(); },
   tok: v => { ex.used.push(+v); drawEx(); }, un: v => { ex.used.splice(+v, 1); drawEx(); },
   pair: (v, e) => { const k = e.dataset.s + v; if (e.dataset.s === 'l' && mem.state.set.auto) speak(item(v).en); if (!ex.sel || ex.sel[0] === e.dataset.s) ex.sel = k; else if (item(ex.sel.slice(1)).de === item(v).de) { ex.hit.push(v); if (!ex.bad[v]) tick(); ex.sel = null; } else { const a = ex.sel[0] === 'l' ? ex.sel.slice(1) : v; ex.bad[a] = 1; bad(a, 'pick'); if (!S.miss.includes(a)) S.miss.push(a); S.q.push({ id: a, type: 'pick', retry: true }); ex.sel = null; e.classList.add('shake'); sess(); setTimeout(() => S && ex.hit && drawEx(), 350); return; }
     drawEx(); if (ex.hit.length === S.q[S.i].ids.length) { S.ok++; next(); } },
@@ -375,7 +411,7 @@ const act = {
   mute: () => { S.q = S.q.map((x, i) => i < S.i || !/^(read|say)$/.test(x.type) ? x : { ...x, type: x.type === 'say' ? (/:w/.test(x.id) ? 'typew' : 'type') : 'bank' }); if (mic) { mic.end = () => {}; mic.stop(); mic = null; } ex = {}; sess(); drawEx(); },
   mic: () => { ex.mmsg = ''; talk((t) => { ex.heard = t; const h = $('#heard'); if (h) h.textContent = t; }, heard); const h = $('#heard'); if (h && mic) { h.textContent = ''; ex.heard = ''; } },
   why: () => { const x = S.q[S.i]; fb.why = unitOf(x.id.split(':')[0]).tip.map(l => l.replace(/^> /, 'Beispiel: ').replace(' = ', ', ')).join('\n'); drawFoot(x, item(x.id)); },
-  also: () => { const f = fb, x = S.q[S.i]; S.q.pop(); if (!S.q.some(q => q.retry && q.id === x.id)) S.miss = S.miss.filter(i => i !== x.id);
+  also: () => { const f = fb, x = S.q[S.i]; S.q = S.q.filter((q, i) => i <= S.i || !(q.retry && q.id === x.id)); if (!S.q.some(q => q.retry && q.id === x.id)) S.miss = S.miss.filter(i => i !== x.id);
     if (f.before) setCard(x.id, f.before); else { const [u, k] = x.id.split(':'); delete mem.cards[u][k]; }
     f.ok = true; f.over = true; S.ok++; tick(); if (!x.retry) good(x.id); write(LSS, { ...S, i: S.i + 1, t: Date.now() }); drawFoot(x, item(x.id)); },
   cm: v => { co.mode = v; coErr = ''; coSave(); render(); }, topic: () => { co.topic++; co.res = null; coSave(); render(); }, essay: checkEssay,
@@ -390,10 +426,10 @@ document.addEventListener('input', e => { const t = e.target; if (t.id === 'ans'
 document.addEventListener('change', e => { const t = e.target, s = mem.state.set; if (t.id === 'restore') return void (t.files[0] && importData(t.files[0])); if (t.id === 'goal') s.goal = +t.value; else if (t.id === 'start') { mem.state.start = t.value; open = null; } else if (t.id === 'speak' || t.id === 'auto' || t.id === 'net') s[t.id] = t.checked; else return; s.t = Date.now(); save('state'); render(); });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { if (e.target.id === 'ans') { e.preventDefault(); if (!e.repeat) check(); } else if (e.target.id === 'draft') { e.preventDefault(); act.send(); } else if (S && !e.target.closest('button,a')) { const g = $('#go'); if (g && !g.disabled) { e.preventDefault(); g.click(); } } }
   if (S && !fb && ex.opts && /^[1-4]$/.test(e.key) && ex.opts[e.key - 1]) act.opt(e.key - 1); });
-const route = () => { const v = location.hash.slice(1); view = ['lernen', 'ueben', 'coach', 'fortschritt'].includes(v) ? v : 'lernen'; hush(); msg = ''; if (S) { S = null; fb = null; sess(); } render(); scrollTo(0, 0); };
+const route = () => { sub = ''; const v = location.hash.slice(1); view = ['lernen', 'ueben', 'coach', 'fortschritt'].includes(v) ? v : 'lernen'; hush(); msg = ''; if (S) { S = null; fb = null; sess(); } render(); scrollTo(0, 0); };
 addEventListener('hashchange', route); 
 view = ['ueben', 'coach', 'fortschritt'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'lernen';
 { const s = read(LSS); if (s && s.q && !s.end && Date.now() - s.t < 12 * 36e5 && mem.state.start) { S = s; if (S.i >= S.q.length && !S.endless) finish(); else { if (S.i >= S.q.length) S.q.push(...pickMix(10)); drawEx(); } } else render(); }
 navigator.storage?.persist?.().catch(() => {});
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') { const had = !!navigator.serviceWorker.controller; navigator.serviceWorker.addEventListener('controllerchange', () => { if (!had) return; if (S || view === 'coach') { msg = 'Eine neue Version ist da. Schließ die App kurz und öffne sie wieder.'; } else location.reload(); }); navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {}); }
 }
