@@ -1,0 +1,16 @@
+NEXT STOP ENGLISH, Version ohne Konto
+
+Am Computer ausprobieren
+  ZIP entpacken und index.html doppelklicken (am besten in Chrome).
+
+Am Handy benutzen
+  Die App braucht eine Internetadresse mit https. Lade dazu den Inhalt dieses
+  Ordners zu einem Webspace deiner Wahl hoch (zum Beispiel GitHub Pages,
+  Netlify oder dein eigener Webspace). Adresse am Handy öffnen, dann:
+    iPhone:  Teilen, "Zum Home-Bildschirm"
+    Android: Menü, "App installieren" oder "Zum Startbildschirm hinzufügen"
+  Danach laufen die Lektionen auch ohne Internet.
+
+Dein Fortschritt
+  liegt nur auf deinem Gerät. Unter "Fortschritt" kannst du eine Sicherung
+  speichern und auf einem anderen Gerät laden.
